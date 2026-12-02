@@ -1,0 +1,98 @@
+name: Probar ECMWF y GFS sin publicar Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  generar:
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [ECMWF, GFS]
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      MODEL: ${{ matrix.model }}
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: Instalar dependencias
+        run: python -m pip install requests matplotlib cartopy numpy xarray cfgrib eccodes ecmwf-opendata==0.3.35
+      - name: Comprobar salida y plazos disponibles
+        run: python model_availability.py
+      - name: Generar mapas
+        shell: bash
+        run: |
+          if [ -e "$MODEL" ]; then
+            echo "La carpeta $MODEL ya existe; se cancela para no mezclar salidas."
+            exit 1
+          fi
+          set +e
+          python -u "${MODEL,,}_generator.py" 2>&1 | tee "$RUNNER_TEMP/model.log"
+          statuses=("${PIPESTATUS[@]}")
+          set -e
+          if [ "${statuses[1]}" -ne 0 ]; then
+            echo "No se pudo guardar el registro."
+            exit 1
+          fi
+          if [ "${statuses[0]}" -ne 0 ]; then
+            exit "${statuses[0]}"
+          fi
+          if grep -E ' -> Error| -> Aviso: (Descarga fallida|No se pudieron pintar)' "$RUNNER_TEMP/model.log"; then
+            echo "La generación tuvo errores; no se guardará como válida."
+            exit 1
+          fi
+      - name: Validar imágenes e índice
+        run: |
+          python validate_model_output.py
+          echo "### $MODEL: salida $MODEL_RUN" >> "$GITHUB_STEP_SUMMARY"
+          echo "Plazos disponibles: $FORECAST_STEPS" >> "$GITHUB_STEP_SUMMARY"
+      - name: Preparar paquete para la prueba
+        shell: bash
+        run: |
+          cp "$RUNNER_TEMP/model.log" "${MODEL,,}-generation.log"
+          zip -q -0 -r "${MODEL,,}.zip" "$MODEL" "${MODEL,,}-index.json" "${MODEL,,}-generation.log"
+      - name: Guardar imágenes y resumen
+        uses: actions/upload-artifact@v4
+        with:
+          name: modelos-prueba-${{ matrix.model }}
+          path: ${{ matrix.model == 'ECMWF' && 'ecmwf.zip' || 'gfs.zip' }}
+          retention-days: 3
+          compression-level: 0
+          if-no-files-found: error
+
+  probar-release:
+    needs: generar
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Recuperar paquetes
+        uses: actions/download-artifact@v4
+        with:
+          pattern: modelos-prueba-*
+          merge-multiple: true
+      - name: Crear Release de prueba
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: prueba-modelos-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          test -f ecmwf.zip
+          test -f gfs.zip
+          gh release create "$TAG" ecmwf.zip gfs.zip \
+            --target "${{ github.sha }}" \
+            --title "Prueba de modelos $TAG" \
+            --notes "Prueba manual de ECMWF y GFS. No publica GitHub Pages." \
+            --prerelease
+          mkdir release-download
+          gh release download "$TAG" --pattern '*.zip' --dir release-download
+          cmp ecmwf.zip release-download/ecmwf.zip
+          cmp gfs.zip release-download/gfs.zip
+          echo "Release de prueba: https://github.com/$GH_REPO/releases/tag/$TAG" >> "$GITHUB_STEP_SUMMARY"
